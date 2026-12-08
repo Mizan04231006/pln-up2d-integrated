@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import pickle
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,13 @@ DATA_DIR = BASE_DIR / "data"
 MODEL_DIR = BASE_DIR / "model"
 ROOT_DIR = BASE_DIR.parent
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+WITA = timezone(timedelta(hours=8), name="WITA")
+WITA_TIMEZONE = "Asia/Makassar"
+INDONESIAN_WEEKDAYS = ("Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu")
+INDONESIAN_MONTHS = (
+    "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+    "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+)
 logger = logging.getLogger(__name__)
 _GROQ_CONNECTION_TESTED = False
 _GROQ_CONNECTION_STATUS = "not_tested"
@@ -55,6 +62,42 @@ OUTAGE_SCALER_FITUR: Any = None
 OUTAGE_EVALUATION: dict[str, Any] = {}
 OUTAGE_READY = False
 OUTAGE_LOAD_ERROR: str | None = None
+
+
+def get_current_wita_datetime() -> datetime:
+    now_utc = datetime.now(timezone.utc)
+    return now_utc.astimezone(WITA)
+
+
+def _build_wita_time_context(current_time: datetime | None = None) -> str:
+    now = current_time or get_current_wita_datetime()
+    utc_offset = now.strftime("%z")
+    utc_offset = f"{utc_offset[:3]}:{utc_offset[3:]}"
+    return (
+        "KONTEKS WAKTU AKTUAL DARI BACKEND:\n"
+        f"Tanggal: {now.day} {INDONESIAN_MONTHS[now.month - 1]} {now.year}\n"
+        f"Hari: {INDONESIAN_WEEKDAYS[now.weekday()]}\n"
+        f"Jam: {now.strftime('%H:%M:%S')}\n"
+        "Zona waktu: WITA\n"
+        f"Timezone: {WITA_TIMEZONE}\n"
+        f"UTC Offset: {utc_offset}\n"
+        "Gunakan nilai backend ini sebagai satu-satunya sumber tanggal dan waktu saat ini."
+    )
+
+
+def _wita_datetime_result() -> dict[str, str]:
+    now = get_current_wita_datetime()
+    offset = now.strftime("%z")
+    return {
+        "date": now.strftime("%Y-%m-%d"),
+        "time": now.strftime("%H:%M:%S"),
+        "day": INDONESIAN_WEEKDAYS[now.weekday()],
+        "timezone": WITA_TIMEZONE,
+        "timezone_label": "WITA",
+        "utc_offset": f"{offset[:3]}:{offset[3:]}",
+        "datetime_iso": now.isoformat(timespec="seconds"),
+    }
+
 
 def _load_backend_environment() -> None:
     load_dotenv(dotenv_path=BASE_DIR / ".env", override=False)
@@ -332,7 +375,7 @@ def _estimate_future_temperature(history_rows: list[dict[str, Any]], target_time
 def _expand_csv_forecast(horizon: int) -> list[dict[str, Any]]:
     prediksi: list[dict[str, Any]] = []
     base = FORECAST_POINTS or [*DEFAULT_FORECAST]
-    start_time = datetime.now().replace(minute=0, second=0, microsecond=0)
+    start_time = get_current_wita_datetime().replace(minute=0, second=0, microsecond=0)
 
     for step in range(horizon):
         point = base[step % len(base)]
@@ -1207,6 +1250,11 @@ AGENT_SYSTEM_PROMPT = (
     "prestasi pribadi, gelar, penghargaan, perusahaan, jabatan, atau pencapaian yang tidak ada "
     "di repository. Gunakan nama lengkap 'Almar'u Zaim Mizan' (bukan username GitHub) dan "
     "jangan menanyakan ulang nama developer kepada user.\n\n"
+    "Aturan waktu aktual untuk PLN UP2D Balikpapan:\n"
+    "1. Gunakan WITA (Asia/Makassar, UTC+08:00) untuk waktu lokal sistem. Jangan gunakan WIB kecuali user secara eksplisit meminta konversi ke WIB.\n"
+    "2. Jika user bertanya jam sekarang, tanggal hari ini, atau hari ini hari apa, gunakan konteks waktu backend dan panggil get_waktu_sekarang.\n"
+    "3. Jangan menebak waktu dari pengetahuan internal atau data training, dan jangan mengarang tanggal/jam.\n"
+    "4. Jangan mengubah WITA menjadi WIB tanpa diminta. Jika pengetahuan model berbeda dengan konteks backend, konteks backend selalu benar.\n\n"
     "Aturan wajib:\n"
     "1. Untuk pertanyaan prediksi beban umum, panggil get_prediksi_beban. Jika user menyebut horizon (contoh 48/72 jam atau 2-3 hari), "
     "isi parameter horizon_jam sesuai permintaan.\n"
@@ -1313,6 +1361,18 @@ AGENT_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_waktu_sekarang",
+            "description": "Mengambil tanggal, hari, dan waktu aktual backend dalam WITA (Asia/Makassar, UTC+08:00). Wajib digunakan untuk pertanyaan tentang waktu saat ini.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 
@@ -1346,6 +1406,11 @@ def _validate_tool_args(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "get_ringkasan_keandalan":
         if args:
             raise ValueError("get_ringkasan_keandalan does not accept parameters")
+        return {}
+
+    if name == "get_waktu_sekarang":
+        if args:
+            raise ValueError("get_waktu_sekarang does not accept parameters")
         return {}
 
     if name == "get_prediksi_beban":
@@ -1422,6 +1487,8 @@ def _summarize_tool_result(name: str, result: dict[str, Any]) -> str:
         )
     if name == "get_riwayat_gangguan":
         return f"jumlah_kejadian={result.get('count', 0)}"
+    if name == "get_waktu_sekarang":
+        return f"{result.get('day')} {result.get('date')} {result.get('time')} {result.get('timezone_label')}"
     return "tool dieksekusi"
 
 
@@ -1429,6 +1496,8 @@ def _execute_agent_tool(name: str, args: dict[str, Any] | None = None) -> dict[s
     if args is None:
         args = {}
     args = _validate_tool_args(name, args)
+    if name == "get_waktu_sekarang":
+        return _wita_datetime_result()
     if name == "get_ringkasan_keandalan":
         summary = compute_keandalan()
         result = {
@@ -1474,8 +1543,34 @@ def _fallback_agent_response(
     )
 
 
+def _requires_current_time_tool(message: str) -> bool:
+    normalized = " ".join(message.casefold().split())
+    current_time_phrases = (
+        "jam berapa sekarang",
+        "jam sekarang",
+        "jam berapa di",
+        "waktu sekarang",
+        "waktu saat ini",
+        "tanggal hari ini",
+        "hari ini tanggal",
+        "tanggal berapa",
+        "tanggal sekarang",
+        "hari ini hari apa",
+        "hari apa hari ini",
+        "sekarang hari apa",
+        "hari apa sekarang",
+        "pukul berapa",
+        "sekarang pukul",
+        "sekarang sudah pukul",
+        "pukul sekarang",
+        "berapa jam sekarang",
+    )
+    return any(phrase in normalized for phrase in current_time_phrases)
+
+
 @app.post("/api/agent/chat", response_model=AgentResponse)
 async def agent_chat(payload: AgentRequest) -> AgentResponse:
+    time_context = _build_wita_time_context()
     tool_traces: list[dict[str, Any]] = []
 
     if Groq is None:
@@ -1485,6 +1580,7 @@ async def agent_chat(payload: AgentRequest) -> AgentResponse:
 
     groq_api_key = _get_groq_api_key()
     model = _get_groq_model()
+    force_current_time_tool = _requires_current_time_tool(payload.message)
 
     try:
         client = Groq(api_key=groq_api_key)
@@ -1494,6 +1590,7 @@ async def agent_chat(payload: AgentRequest) -> AgentResponse:
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+        {"role": "system", "content": time_context},
         {"role": "user", "content": payload.message},
     ]
 
@@ -1504,7 +1601,11 @@ async def agent_chat(payload: AgentRequest) -> AgentResponse:
                 model=model,
                 messages=messages,
                 tools=AGENT_TOOLS,
-                tool_choice="auto",
+                tool_choice=(
+                    {"type": "function", "function": {"name": "get_waktu_sekarang"}}
+                    if force_current_time_tool
+                    else "auto"
+                ),
                 temperature=0.3,
             )
         except Exception as exc:
@@ -1587,6 +1688,9 @@ async def agent_chat(payload: AgentRequest) -> AgentResponse:
                 }
             )
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": tool_content})
+
+        if any(call["name"] == "get_waktu_sekarang" for call in normalized_calls):
+            force_current_time_tool = False
 
     return _fallback_agent_response(payload.message, "EMPTY_RESPONSE", tool_traces)
 

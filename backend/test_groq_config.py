@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -32,6 +33,7 @@ class GroqConfigurationTests(unittest.TestCase):
             patch.dict(os.environ, {"GROQ_API_KEY": "", "GROQ_MODEL": ""}),
             patch.object(main, "_GROQ_CONNECTION_TESTED", False),
             patch.object(main, "_GROQ_CONNECTION_STATUS", "not_tested"),
+            patch.object(main, "_build_wita_time_context", wraps=main._build_wita_time_context) as time_context,
             self.assertLogs(main.logger, level="WARNING") as captured_logs,
         ):
             response = main.health()
@@ -40,6 +42,7 @@ class GroqConfigurationTests(unittest.TestCase):
             chat_response = asyncio.run(main.agent_chat(main.AgentRequest(message="test")))
 
         self.assertEqual(chat_response.source, "fallback")
+        time_context.assert_called_once()
         self.assertIn("reason=API_KEY_MISSING", "\n".join(captured_logs.output))
 
     def test_missing_sdk_uses_fallback_with_specific_reason(self) -> None:
@@ -207,6 +210,7 @@ class GroqConfigurationTests(unittest.TestCase):
                 "get_ringkasan_keandalan",
                 "get_detail_penyulang",
                 "get_riwayat_gangguan",
+                "get_waktu_sekarang",
             },
         )
         for schema in schemas.values():
@@ -225,6 +229,126 @@ class GroqConfigurationTests(unittest.TestCase):
             set(schemas["get_riwayat_gangguan"]["properties"]),
             {"feeder_id", "bulan"},
         )
+        self.assertEqual(schemas["get_waktu_sekarang"]["properties"], {})
+
+    def test_wita_clock_converts_utc_and_formats_iso_offset(self) -> None:
+        class FixedDateTime:
+            @staticmethod
+            def now(tz: object = None) -> datetime:
+                self.assertEqual(tz, timezone.utc)
+                return datetime(2026, 12, 8, 9, 21, tzinfo=timezone.utc)
+
+        with patch.object(main, "datetime", FixedDateTime):
+            result = main._wita_datetime_result()
+
+        self.assertEqual(result["date"], "2026-12-08")
+        self.assertEqual(result["time"], "17:21:00")
+        self.assertEqual(result["day"], "Selasa")
+        self.assertEqual(result["timezone"], "Asia/Makassar")
+        self.assertEqual(result["timezone_label"], "WITA")
+        self.assertEqual(result["utc_offset"], "+08:00")
+        self.assertEqual(result["datetime_iso"], "2026-12-08T17:21:00+08:00")
+
+    def test_waktu_tool_returns_backend_clock(self) -> None:
+        fixed_time = datetime(2026, 12, 8, 17, 21, tzinfo=main.WITA)
+        with patch.object(main, "get_current_wita_datetime", return_value=fixed_time):
+            result = main._execute_agent_tool("get_waktu_sekarang", {})
+
+        self.assertEqual(result["time"], "17:21:00")
+        self.assertEqual(result["utc_offset"], "+08:00")
+        self.assertEqual(main._summarize_tool_result("get_waktu_sekarang", result), "Selasa 2026-12-08 17:21:00 WITA")
+
+    def test_dynamic_time_context_is_recomputed_for_each_chat_request(self) -> None:
+        first_time = datetime(2026, 12, 8, 17, 21, tzinfo=main.WITA)
+        second_time = datetime(2026, 12, 8, 17, 22, tzinfo=main.WITA)
+        contexts: list[str] = []
+
+        class ContextCaptureGroq:
+            def __init__(self, *, api_key: str) -> None:
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+            def create(self, **kwargs: object) -> object:
+                contexts.append(kwargs["messages"][1]["content"])
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="Jawaban", tool_calls=None))]
+                )
+
+        with (
+            patch.dict(os.environ, {"GROQ_API_KEY": "test-groq-key", "GROQ_MODEL": "test-model"}),
+            patch.object(main, "Groq", ContextCaptureGroq),
+            patch.object(main, "get_current_wita_datetime", side_effect=[first_time, second_time]),
+        ):
+            asyncio.run(main.agent_chat(main.AgentRequest(message="Jelaskan sistem")))
+            asyncio.run(main.agent_chat(main.AgentRequest(message="Jelaskan sistem")))
+
+        self.assertEqual(len(contexts), 2)
+        self.assertIn("17:21:00", contexts[0])
+        self.assertIn("17:22:00", contexts[1])
+
+    def test_five_time_questions_force_time_tool_and_return_groq_source(self) -> None:
+        prompts = [
+            "Jam berapa sekarang?",
+            "Hari ini tanggal berapa?",
+            "Sekarang hari apa?",
+            "Apakah sekarang sudah pukul 17:00 WITA?",
+            "Berapa jam sekarang di Balikpapan?",
+        ]
+        fixed_time = datetime(2026, 12, 8, 17, 21, tzinfo=main.WITA)
+
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                calls: list[dict[str, object]] = []
+
+                class TimeToolGroq:
+                    def __init__(self, *, api_key: str) -> None:
+                        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+                    def create(self, **kwargs: object) -> object:
+                        calls.append(kwargs)
+                        tool_messages = [message for message in kwargs["messages"] if message["role"] == "tool"]
+                        if tool_messages:
+                            payload = json.loads(tool_messages[-1]["content"])
+                            answer = (
+                                f"Backend: {payload['day']}, {payload['date']}, "
+                                f"{payload['time']} {payload['timezone_label']}."
+                            )
+                            return SimpleNamespace(
+                                choices=[SimpleNamespace(message=SimpleNamespace(content=answer, tool_calls=None))]
+                            )
+                        tool_call = SimpleNamespace(
+                            id="time-tool-call",
+                            function=SimpleNamespace(name="get_waktu_sekarang", arguments="{}"),
+                        )
+                        return SimpleNamespace(
+                            choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tool_call]))]
+                        )
+
+                with (
+                    patch.dict(os.environ, {"GROQ_API_KEY": "test-groq-key", "GROQ_MODEL": "test-model"}),
+                    patch.object(main, "Groq", TimeToolGroq),
+                    patch.object(main, "get_current_wita_datetime", return_value=fixed_time),
+                ):
+                    response = asyncio.run(main.agent_chat(main.AgentRequest(message=prompt)))
+
+                self.assertEqual(response.source, "groq:test-model")
+                self.assertEqual(response.tool_traces[0]["tool"], "get_waktu_sekarang")
+                self.assertEqual(response.tool_traces[0]["status"], "executed")
+                self.assertIn("17:21:00 WITA", response.answer)
+                self.assertEqual(calls[0]["tool_choice"], {
+                    "type": "function",
+                    "function": {"name": "get_waktu_sekarang"},
+                })
+                self.assertEqual(calls[1]["tool_choice"], "auto")
+
+    def test_csv_forecast_fallback_uses_wita_hour_without_changing_values(self) -> None:
+        fixed_time = datetime(2026, 12, 8, 17, 21, tzinfo=main.WITA)
+        with (
+            patch.object(main, "get_current_wita_datetime", return_value=fixed_time),
+            patch.object(main, "FORECAST_POINTS", [{"hour": "x", "beban_mw": 12.5}]),
+        ):
+            result = main._expand_csv_forecast(1)
+
+        self.assertEqual(result, [{"hour": "18:00", "beban_mw": 12.5}])
 
     def test_detail_and_history_dispatch_resolve_names_in_active_master(self) -> None:
         feeder_id, feeder = next(
