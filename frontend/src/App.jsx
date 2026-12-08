@@ -126,7 +126,7 @@ function App() {
           id: `${Date.now()}-assistant-error`,
           role: 'assistant',
           text: 'AI Agent sedang tidak tersedia saat ini. Periksa koneksi backend dan coba lagi.',
-          source: 'fallback',
+          source: 'error',
           toolTraces: [],
         },
       ]);

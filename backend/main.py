@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
 import pickle
 from datetime import datetime, timedelta
@@ -18,14 +19,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 try:
+    import groq as groq_sdk
     from groq import Groq
 except ImportError:  # pragma: no cover
+    groq_sdk = None
     Groq = None
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 MODEL_DIR = BASE_DIR / "model"
 ROOT_DIR = BASE_DIR.parent
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+logger = logging.getLogger(__name__)
+_GROQ_CONNECTION_TESTED = False
+_GROQ_CONNECTION_STATUS = "not_tested"
 
 FITUR_INPUT = ["Beban_MW", "Suhu_C", "Jam", "Hari_Minggu", "Bulan", "Adalah_Libur"]
 FORECAST_WINDOW_HOURS = 24
@@ -49,8 +56,55 @@ OUTAGE_EVALUATION: dict[str, Any] = {}
 OUTAGE_READY = False
 OUTAGE_LOAD_ERROR: str | None = None
 
-# Always read .env from backend folder, even if uvicorn is started from another cwd.
-load_dotenv(dotenv_path=BASE_DIR / ".env")
+def _load_backend_environment() -> None:
+    load_dotenv(dotenv_path=BASE_DIR / ".env", override=False)
+
+
+def _get_groq_api_key() -> str:
+    return os.getenv("GROQ_API_KEY", "").strip()
+
+
+def _get_groq_model() -> str:
+    return os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL
+
+
+def _groq_key_is_configured() -> bool:
+    api_key = _get_groq_api_key()
+    return bool(api_key and "tempel_api_key" not in api_key.lower())
+
+
+def _record_groq_connection_status(status: str) -> None:
+    global _GROQ_CONNECTION_TESTED, _GROQ_CONNECTION_STATUS
+    _GROQ_CONNECTION_TESTED = True
+    _GROQ_CONNECTION_STATUS = status
+
+
+def _classify_groq_error(error: Exception) -> str:
+    if groq_sdk is not None:
+        if isinstance(error, groq_sdk.APITimeoutError):
+            return "REQUEST_TIMEOUT"
+        if isinstance(error, groq_sdk.AuthenticationError):
+            return "AUTHENTICATION_ERROR"
+        if isinstance(error, groq_sdk.NotFoundError):
+            return "MODEL_NOT_FOUND"
+        if isinstance(error, groq_sdk.RateLimitError):
+            return "RATE_LIMIT"
+        if isinstance(error, groq_sdk.APIConnectionError):
+            return "CONNECTION_ERROR"
+
+    status_code = getattr(error, "status_code", None)
+    if status_code in (401, 403):
+        return "AUTHENTICATION_ERROR"
+    if status_code == 404:
+        return "MODEL_NOT_FOUND"
+    if status_code == 408 or status_code == 504:
+        return "REQUEST_TIMEOUT"
+    if status_code == 429:
+        return "RATE_LIMIT"
+    return "GROQ_API_ERROR"
+
+
+_load_backend_environment()
 
 app = FastAPI(
     title="PLN UP2D Balikpapan Integrated System",
@@ -1067,8 +1121,31 @@ def generate_fallback_agent_answer(message: str) -> str:
 
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "service": "pln-up2d-integrated"}
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "pln-up2d-integrated",
+        "groq": {
+            "configured": _groq_key_is_configured(),
+            "model": _get_groq_model(),
+            "sdk_available": Groq is not None,
+        },
+    }
+
+
+@app.get("/api/agent/status")
+def agent_status() -> dict[str, Any]:
+    sdk_available = Groq is not None
+    api_key_configured = _groq_key_is_configured()
+    return {
+        "provider": "groq",
+        "sdk_available": sdk_available,
+        "api_key_configured": api_key_configured,
+        "model": _get_groq_model(),
+        "configured": sdk_available and api_key_configured,
+        "connection_tested": _GROQ_CONNECTION_TESTED,
+        "connection_status": _GROQ_CONNECTION_STATUS,
+    }
 
 
 @app.get("/api/data/source")
@@ -1134,9 +1211,10 @@ AGENT_SYSTEM_PROMPT = (
     "1. Untuk pertanyaan prediksi beban umum, panggil get_prediksi_beban. Jika user menyebut horizon (contoh 48/72 jam atau 2-3 hari), "
     "isi parameter horizon_jam sesuai permintaan.\n"
     "2. Untuk pertanyaan ringkasan sistem SAIDI/SAIFI/CAIDI seluruh UP2D, panggil get_ringkasan_keandalan.\n"
-    "3. Untuk pertanyaan satu penyulang tertentu (contoh Karang Joang), panggil get_detail_penyulang dengan feeder_id yang sesuai.\n"
-    "4. Untuk pertanyaan daftar kejadian gangguan mentah pada penyulang/bulan tertentu, panggil get_riwayat_gangguan dengan feeder_id dan/atau bulan.\n"
+    "3. Untuk pertanyaan satu penyulang tertentu, panggil get_detail_penyulang dengan ID atau nama persis dari data aktif.\n"
+    "4. Untuk riwayat gangguan penyulang/bulan tertentu, panggil get_riwayat_gangguan dengan ID/nama persis dan/atau bulan.\n"
     "5. JANGAN PERNAH mengarang angka dari ingatan; semua angka harus berasal dari hasil tool.\n"
+    "Jika tool melaporkan feeder tidak ditemukan atau data kosong, jelaskan bahwa data tidak tersedia; jangan menebak ID atau angka.\n"
     "6. Ingatkan singkat bahwa data bersifat contoh/simulasi (bukan data SCADA real-time) saat pertama kali "
     "menyebut angka spesifik dalam sesi.\n"
     "7. Anda hanya memberi analisis/rekomendasi (decision-support) — jangan pernah memerintahkan tindakan "
@@ -1155,10 +1233,14 @@ AGENT_TOOLS = [
         "function": {
             "name": "get_ringkasan_keandalan",
             "description": (
-                "Mengambil ringkasan indeks keandalan jaringan (SAIDI, SAIFI, CAIDI), rincian per penyulang, "
-                "tren bulanan, dan perbandingan terhadap standar SPLN/IEEE."
+                "Mengambil ringkasan SAIDI/SAIFI/CAIDI, tren bulanan, standar SPLN/IEEE, dan kualitas data. "
+                "Gunakan get_detail_penyulang untuk rincian satu penyulang."
             ),
-            "parameters": {"type": "object", "properties": {}},
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
         },
     },
     {
@@ -1176,9 +1258,10 @@ AGENT_TOOLS = [
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 168,
-                        "description": "Jumlah jam prediksi ke depan."
+                        "description": "Jumlah jam prediksi ke depan; opsional, default 24 jam."
                     }
                 },
+                "additionalProperties": False,
             },
         },
     },
@@ -1186,17 +1269,20 @@ AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "get_detail_penyulang",
-            "description": "Mengambil detail SAIDI/SAIFI/CAIDI, jumlah kejadian, dan daftar event untuk satu penyulang.",
+            "description": (
+                "Mengambil detail SAIDI/SAIFI/CAIDI, jumlah kejadian, dan event. feeder_id menerima ID feeder "
+                "atau nama persis dari data aktif; jika tidak cocok, hasil tool menjelaskan data tidak tersedia."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "feeder_id": {
                         "type": "string",
-                        "enum": sorted(FEEDER_MAP.keys()),
-                        "description": "ID penyulang yang valid, contoh: KJG, KLD, MGR."
+                        "description": "ID atau nama penyulang persis dari data aktif; jangan menebak ID yang tidak dikenal."
                     }
                 },
                 "required": ["feeder_id"],
+                "additionalProperties": False,
             },
         },
     },
@@ -1204,14 +1290,16 @@ AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "get_riwayat_gangguan",
-            "description": "Mengambil daftar kejadian gangguan mentah dari data incidents berdasarkan feeder_id dan/atau bulan.",
+            "description": (
+                "Mengambil daftar kejadian gangguan dari data aplikasi berdasarkan feeder_id dan/atau bulan. "
+                "feeder_id dapat berupa ID atau nama persis dari data aktif; jangan menebak ID."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "feeder_id": {
                         "type": "string",
-                        "enum": sorted(FEEDER_MAP.keys()),
-                        "description": "Opsional. ID penyulang yang valid."
+                        "description": "Opsional. ID atau nama penyulang persis dari data aktif."
                     },
                     "bulan": {
                         "description": "Opsional. Bulan dalam angka 1-12 atau nama bulan Indonesia (contoh: Maret).",
@@ -1220,7 +1308,8 @@ AGENT_TOOLS = [
                             {"type": "string"}
                         ]
                     }
-                }
+                },
+                "additionalProperties": False,
             },
         },
     },
@@ -1228,8 +1317,82 @@ AGENT_TOOLS = [
 
 
 def _parse_tool_args(raw_args: str | None) -> dict[str, Any]:
-    if not raw_args:
+    if raw_args is None or not raw_args.strip():
         return {}
+    try:
+        parsed = json.loads(raw_args)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Tool arguments must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    return parsed
+
+
+def _resolve_feeder_reference(feeder_reference: str) -> str:
+    reference = feeder_reference.strip()
+    feeder_id = reference.upper()
+    if feeder_id in FEEDER_MAP:
+        return feeder_id
+    for known_id, feeder in FEEDER_MAP.items():
+        if str(feeder.get("name", "")).strip().casefold() == reference.casefold():
+            return known_id
+    return reference
+
+
+def _validate_tool_args(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be an object")
+
+    if name == "get_ringkasan_keandalan":
+        if args:
+            raise ValueError("get_ringkasan_keandalan does not accept parameters")
+        return {}
+
+    if name == "get_prediksi_beban":
+        unknown = set(args) - {"horizon_jam"}
+        if unknown:
+            raise ValueError("get_prediksi_beban received unknown parameters")
+        if "horizon_jam" not in args:
+            return {}
+        horizon = args["horizon_jam"]
+        if type(horizon) is not int or not 1 <= horizon <= MAX_FORECAST_HORIZON:
+            raise ValueError("horizon_jam must be an integer from 1 to 168")
+        return {"horizon_jam": horizon}
+
+    if name == "get_detail_penyulang":
+        unknown = set(args) - {"feeder_id"}
+        if unknown:
+            raise ValueError("get_detail_penyulang received unknown parameters")
+        feeder_id = args.get("feeder_id")
+        if not isinstance(feeder_id, str) or not feeder_id.strip():
+            raise ValueError("feeder_id is required")
+        return {"feeder_id": _resolve_feeder_reference(feeder_id)}
+
+    if name == "get_riwayat_gangguan":
+        unknown = set(args) - {"feeder_id", "bulan"}
+        if unknown:
+            raise ValueError("get_riwayat_gangguan received unknown parameters")
+        validated: dict[str, Any] = {}
+        if "feeder_id" in args:
+            feeder_id = args["feeder_id"]
+            if not isinstance(feeder_id, str) or not feeder_id.strip():
+                raise ValueError("feeder_id must be a non-empty string")
+            validated["feeder_id"] = _resolve_feeder_reference(feeder_id)
+        if "bulan" in args:
+            month = args["bulan"]
+            if type(month) is int:
+                if not 1 <= month <= 12:
+                    raise ValueError("bulan must be from 1 to 12")
+            elif isinstance(month, str):
+                if _normalize_month_to_index(month) is None:
+                    raise ValueError("bulan must be a valid month number or name")
+                month = month.strip()
+            else:
+                raise ValueError("bulan must be an integer or month name")
+            validated["bulan"] = month
+        return validated
+
+    raise ValueError("Unknown tool name")
 
 
 def _summarize_tool_result(name: str, result: dict[str, Any]) -> str:
@@ -1260,17 +1423,22 @@ def _summarize_tool_result(name: str, result: dict[str, Any]) -> str:
     if name == "get_riwayat_gangguan":
         return f"jumlah_kejadian={result.get('count', 0)}"
     return "tool dieksekusi"
-    try:
-        parsed = json.loads(raw_args)
-        return parsed if isinstance(parsed, dict) else {}
-    except json.JSONDecodeError:
-        return {}
 
 
 def _execute_agent_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
-    args = args or {}
+    if args is None:
+        args = {}
+    args = _validate_tool_args(name, args)
     if name == "get_ringkasan_keandalan":
-        return compute_keandalan()
+        summary = compute_keandalan()
+        result = {
+            "summary": summary["summary"],
+            "monthly": summary["monthly"],
+            "standards": summary["standards"],
+        }
+        if "dataQuality" in summary:
+            result["dataQuality"] = summary["dataQuality"]
+        return result
     if name == "get_prediksi_beban":
         horizon = args.get("horizon_jam", DEFAULT_FORECAST_HORIZON)
         return compute_forecast(horizon=horizon)
@@ -1284,28 +1452,54 @@ def _execute_agent_tool(name: str, args: dict[str, Any] | None = None) -> dict[s
     return {"error": f"tool tidak dikenal: {name}"}
 
 
+def _fallback_agent_response(
+    message: str,
+    reason: str,
+    tool_traces: list[dict[str, Any]] | None = None,
+    error: Exception | None = None,
+) -> AgentResponse:
+    if error is None:
+        logger.warning("AI Agent fallback reason=%s", reason)
+    else:
+        logger.error(
+            "AI Agent fallback reason=%s error_type=%s http_status=%s",
+            reason,
+            type(error).__name__,
+            getattr(error, "status_code", None),
+        )
+    return AgentResponse(
+        answer=generate_fallback_agent_answer(message),
+        source="fallback",
+        tool_traces=tool_traces or [],
+    )
+
+
 @app.post("/api/agent/chat", response_model=AgentResponse)
 async def agent_chat(payload: AgentRequest) -> AgentResponse:
-    groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
     tool_traces: list[dict[str, Any]] = []
 
-    if Groq is None or not groq_api_key or "tempel_api_key" in groq_api_key:
-        return AgentResponse(
-            answer=generate_fallback_agent_answer(payload.message),
-            source="fallback",
-            tool_traces=[],
-        )
+    if Groq is None:
+        return _fallback_agent_response(payload.message, "SDK_NOT_AVAILABLE")
+    if not _groq_key_is_configured():
+        return _fallback_agent_response(payload.message, "API_KEY_MISSING")
 
-    model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+    groq_api_key = _get_groq_api_key()
+    model = _get_groq_model()
 
     try:
         client = Groq(api_key=groq_api_key)
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": AGENT_SYSTEM_PROMPT},
-            {"role": "user", "content": payload.message},
-        ]
+    except Exception as exc:  # pragma: no cover
+        reason = _classify_groq_error(exc)
+        return _fallback_agent_response(payload.message, reason, error=exc)
 
-        for _ in range(3):  # dikurangi dari 4 -> 3: menjaga total latensi di bawah batas 10s Vercel Hobby
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+        {"role": "user", "content": payload.message},
+    ]
+
+    for _ in range(3):  # Keep the request within the Vercel function time budget.
+        _record_groq_connection_status("testing")
+        try:
             completion = client.chat.completions.create(
                 model=model,
                 messages=messages,
@@ -1313,50 +1507,88 @@ async def agent_chat(payload: AgentRequest) -> AgentResponse:
                 tool_choice="auto",
                 temperature=0.3,
             )
-            msg = completion.choices[0].message
+        except Exception as exc:
+            reason = _classify_groq_error(exc)
+            _record_groq_connection_status(reason.lower())
+            return _fallback_agent_response(payload.message, reason, tool_traces, exc)
 
-            if msg.tool_calls:
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": msg.content or "",
-                        "tool_calls": [
-                            {
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"},
-                            }
-                            for tc in msg.tool_calls
-                        ],
-                    }
-                )
-                for tc in msg.tool_calls:
-                    args = _parse_tool_args(tc.function.arguments)
-                    result = _execute_agent_tool(tc.function.name, args)
-                    tool_traces.append(
-                        {
-                            "tool": tc.function.name,
-                            "args": args,
-                            "summary": _summarize_tool_result(tc.function.name, result),
-                        }
-                    )
-                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(result)})
-                continue
+        _record_groq_connection_status("connected")
+        try:
+            choices = completion.choices
+            msg = choices[0].message if choices else None
+            if msg is None:
+                return _fallback_agent_response(payload.message, "EMPTY_RESPONSE", tool_traces)
+            tool_calls = msg.tool_calls or []
+            answer = msg.content.strip() if isinstance(msg.content, str) else ""
+        except Exception as exc:
+            return _fallback_agent_response(payload.message, "GROQ_API_ERROR", tool_traces, exc)
 
-            answer = (msg.content or "").strip() or generate_fallback_agent_answer(payload.message)
+        if not tool_calls:
+            if not answer:
+                return _fallback_agent_response(payload.message, "EMPTY_RESPONSE", tool_traces)
             return AgentResponse(answer=answer, source=f"groq:{model}", tool_traces=tool_traces)
 
-        return AgentResponse(
-            answer=generate_fallback_agent_answer(payload.message),
-            source="fallback",
-            tool_traces=tool_traces,
+        normalized_calls: list[dict[str, str]] = []
+        try:
+            for tool_call in tool_calls:
+                function = tool_call.function
+                normalized_calls.append(
+                    {
+                        "id": tool_call.id,
+                        "name": function.name,
+                        "arguments": function.arguments or "{}",
+                    }
+                )
+        except Exception as exc:
+            return _fallback_agent_response(payload.message, "TOOL_CALL_ERROR", tool_traces, exc)
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": answer,
+                "tool_calls": [
+                    {
+                        "id": call["id"],
+                        "type": "function",
+                        "function": {"name": call["name"], "arguments": call["arguments"]},
+                    }
+                    for call in normalized_calls
+                ],
+            }
         )
-    except Exception as exc:  # pragma: no cover
-        return AgentResponse(
-            answer=f"Groq gagal dipanggil: {exc}. {generate_fallback_agent_answer(payload.message)}",
-            source="fallback",
-            tool_traces=tool_traces,
-        )
+
+        for call in normalized_calls:
+            args: dict[str, Any] = {}
+            try:
+                args = _validate_tool_args(call["name"], _parse_tool_args(call["arguments"]))
+                result = _execute_agent_tool(call["name"], args)
+                if not isinstance(result, dict):
+                    raise ValueError("Tool returned an invalid result")
+                tool_content = json.dumps(result)
+                summary = _summarize_tool_result(call["name"], result)
+            except Exception as exc:
+                tool_traces.append(
+                    {
+                        "tool": call["name"],
+                        "args": args,
+                        "summary": "tool execution failed",
+                        "status": "error",
+                    }
+                )
+                return _fallback_agent_response(payload.message, "TOOL_CALL_ERROR", tool_traces, exc)
+
+            tool_traces.append(
+                {
+                    "tool": call["name"],
+                    "args": args,
+                    "summary": summary,
+                    "status": "executed",
+                    "data_available": "error" not in result,
+                }
+            )
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": tool_content})
+
+    return _fallback_agent_response(payload.message, "EMPTY_RESPONSE", tool_traces)
 
 
 @app.get("/")
